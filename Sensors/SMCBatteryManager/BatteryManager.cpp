@@ -75,8 +75,8 @@ void BatteryManager::checkDevices() {
 			if (!adapterCount && !externalPowerConnected)
 				externalPowerConnected |= calculatedACAdapterConnection[i];
 		}
-	} else {
-		// Safe to assume without batteries you need AC
+	} else if (adapterCount == 0) {
+		// Safe to assume without batteries you need AC only when no ACPI AC adapter exists
 		externalPowerConnected = true;
 	}
 
@@ -359,8 +359,8 @@ bool BatteryManager::externalPowerConnected() {
 		}
 	}
 
-	// Safe to assume without batteries you need AC
-	return hasBateries == false;
+	// Assume AC without batteries only when no ACPI AC adapters exist
+	return (adapterCount == 0) && (hasBateries == false);
 }
 
 uint16_t BatteryManager::calculateBatteryStatus(size_t index) {

@@ -148,7 +148,8 @@ IOSMBusStatus SMCSMBusController::startRequest(IOSMBusRequest *request) {
 					IOSimpleLockLock(BatteryManager::getShared()->stateLock);
 					if (BatteryManager::getShared()->batteriesConnected()) {
 						valueToWrite = kMPresentBatt_A_Bit;
-						if ((BatteryManager::getShared()->state.btInfo[0].state.state & ACPIBattery::BSTStateMask) == ACPIBattery::BSTCharging)
+						if (BatteryManager::getShared()->externalPowerConnected() &&
+							(BatteryManager::getShared()->state.btInfo[0].state.state & ACPIBattery::BSTStateMask) == ACPIBattery::BSTCharging)
 							valueToWrite |= kMChargingBatt_A_Bit;
 					}
 					IOSimpleLockUnlock(BatteryManager::getShared()->stateLock);
@@ -190,7 +191,16 @@ IOSMBusStatus SMCSMBusController::startRequest(IOSMBusRequest *request) {
 				case kBReadCellVoltage2Cmd:
 				case kBReadCellVoltage3Cmd:
 				case kBReadCellVoltage4Cmd: {
-					setReceiveData(transaction, defaultBatteryCellVoltage);
+					IOSimpleLockLock(BatteryManager::getShared()->stateLock);
+					uint32_t packMv = BatteryManager::getShared()->state.btInfo[0].state.presentVoltage;
+					IOSimpleLockUnlock(BatteryManager::getShared()->stateLock);
+					uint16_t cellMv = defaultBatteryCellVoltage;
+					if (packMv >= 8500 && packMv <= 13800) {
+						cellMv = (transaction->command == kBReadCellVoltage4Cmd) ? 0 : static_cast<uint16_t>(packMv / 3);
+					} else if (packMv > 13800 && packMv <= 20000) {
+						cellMv = static_cast<uint16_t>(packMv / 4);
+					}
+					setReceiveData(transaction, cellMv);
 					break;
 				}
 				case kBCurrentCmd: {
@@ -372,6 +382,9 @@ IOSMBusStatus SMCSMBusController::startRequest(IOSMBusRequest *request) {
 	BatteryManager::getShared()->lastAccess = getCurrentTimeNs();
 	IOSimpleLockUnlock(BatteryManager::getShared()->stateLock);
 
+	if (timer)
+		timer->setTimeoutMS(FastRequestDelayMs);
+
 	return result;
 }
 
@@ -397,16 +410,29 @@ IOReturn SMCSMBusController::handleACPINotification(void *target) {
 	SMCSMBusController *self = static_cast<SMCSMBusController *>(target);
 	if (self) {
 		auto &bmgr = *BatteryManager::getShared();
+		uint64_t nowNs = getCurrentTimeNs();
 		// TODO: when we have multiple batteries, handle insertion or removal of a single battery
 		IOSimpleLockLock(bmgr.stateLock);
 		bool batteriesConnected = bmgr.batteriesConnected();
 		bool adaptersConnected = bmgr.adaptersConnected();
-		self->prevBatteriesConnected = batteriesConnected;
-		self->prevAdaptersConnected = adaptersConnected;
+		uint32_t chargingState = bmgr.state.btInfo[0].state.state & ACPIBattery::BSTStateMask;
+		bool changed = (self->lastAlarmNs == 0) ||
+			(batteriesConnected != self->prevBatteriesConnected) ||
+			(adaptersConnected != self->prevAdaptersConnected) ||
+			(chargingState != self->prevChargingState);
+		bool shouldNotify = changed || ((nowNs - self->lastAlarmNs) >= AlarmDebounceNs);
+		if (shouldNotify) {
+			self->prevBatteriesConnected = batteriesConnected;
+			self->prevAdaptersConnected = adaptersConnected;
+			self->prevChargingState = chargingState;
+			self->lastAlarmNs = nowNs;
+		}
 		IOSimpleLockUnlock(bmgr.stateLock);
-		uint8_t data[] = {kBMessageStatusCmd, batteriesConnected};
-		DBGLOG("smcbus", "sending kBMessageStatusCmd with data %x", data[1]);
-		self->messageClients(kIOMessageSMBusAlarm, data, arrsize(data));
+		if (shouldNotify) {
+			uint8_t data[] = {kBMessageStatusCmd, batteriesConnected};
+			DBGLOG("smcbus", "sending kBMessageStatusCmd with data %x", data[1]);
+			self->messageClients(kIOMessageSMBusAlarm, data, arrsize(data));
+		}
 		return kIOReturnSuccess;
 	}
 	return kIOReturnBadArgument;
@@ -418,6 +444,10 @@ IOReturn SMCSMBusController::setPowerState(unsigned long state, IOService *devic
 		if (!BatteryManager::getShared()->quickPollDisabled)
 			atomic_store_explicit(&BatteryManager::getShared()->quickPoll, ACPIBattery::QuickPollCount, memory_order_release);
 		BatteryManager::getShared()->wake();
+		if (timer) {
+			timer->enable();
+			timer->setTimeoutMS(TimerTimeoutMs);
+		}
 	} else {
 		DBGLOG("smcbus", "%s we are sleeping", safeString(device->getName()));
 		atomic_store_explicit(&BatteryManager::getShared()->quickPoll, 0, memory_order_release);

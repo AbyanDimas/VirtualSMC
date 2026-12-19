@@ -40,11 +40,15 @@ class EXPORT SMCSMBusController : public IOSMBusController {
 	static void setReceiveData(IOSMBusTransaction *transaction, uint16_t valueToWrite);
 
 	/**
-	 *  Sensible defaults for timer probing and rechecking the new commands.
-	 *  Note: when it was 1000, after extending the code it failed to read all data in 10 seconds,
-	 *  so AppleSmartBatteryManager aborted polling.
+	 *  Watchdog interval and fast per-request completion delay in milliseconds.
 	 */
-	static constexpr uint32_t TimerTimeoutMs = 100;
+	static constexpr uint32_t TimerTimeoutMs = 50;
+	static constexpr uint32_t FastRequestDelayMs = 4;
+
+	/**
+	 *  Minimum interval between unchanged ACPI alarm forwards to AppleSmartBatteryManager.
+	 */
+	static constexpr uint64_t AlarmDebounceNs = 10000000000ULL;
 
 	/**
 	 *  A workloop in charge of handling timer events with requests.
@@ -166,6 +170,12 @@ protected:
 	 *  @return true on success
 	 */
 	bool prevAdaptersConnected {false};
+
+	/**
+	 *  Last battery charging state and alarm timestamp (guarded by stateLock).
+	 */
+	uint32_t prevChargingState {0};
+	uint64_t lastAlarmNs {0};
 };
 
 #endif /* SMCSMBusController_hpp */

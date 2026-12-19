@@ -6,6 +6,7 @@
 //
 
 #include "ACPIBattery.hpp"
+#include "BatteryManager.hpp"
 #include <IOKit/battery/AppleSmartBatteryCommands.h>
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_compat.hpp>
@@ -177,26 +178,28 @@ bool ACPIBattery::getBatteryInfo(BatteryInfo &bi, bool extended) {
 bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
 	OSObject *acpi = nullptr;
 	if (device->evaluateObject(AcpiBatteryStatus, &acpi) != kIOReturnSuccess) {
-		//CHECKME: unsure why this should be done here, this may be a mistake
-		// of the original implementation, in which case no code is to be run.
+		bstErrorCount++;
 		IOSimpleLockLock(batteryInfoLock);
 		batteryInfo->state.lastRemainingCapacity = batteryInfo->state.remainingCapacity;
+		bool full = batteryInfo->state.batteryIsFull;
 		IOSimpleLockUnlock(batteryInfoLock);
-		return false;
+		DBGLOG("acpib", "battery %d _BST failed (%u)", id, bstErrorCount);
+		return full;
 	}
 
 	auto status = OSDynamicCast(OSArray, acpi);
 	if (!status) {
+		bstErrorCount++;
 		IOSimpleLockLock(batteryInfoLock);
-		batteryInfo->connected = false;
-		//CHECKME: unsure why this should be done here, this may be a mistake
-		// of the original implementation, in which case no code is to be run.
+		if (bstErrorCount >= DisconnectDebounceThreshold)
+			batteryInfo->connected = false;
 		batteryInfo->state.lastRemainingCapacity = batteryInfo->state.remainingCapacity;
 		IOSimpleLockUnlock(batteryInfoLock);
-		SYSLOG("acpib", "error in ACPI data");
+		SYSLOG("acpib", "error in ACPI data (%u)", bstErrorCount);
 		acpi->release();
 		return false;
 	}
+	bstErrorCount = 0;
 
 	IOSimpleLockLock(batteryInfoLock);
 	auto st = batteryInfo->state;
@@ -333,16 +336,33 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
 		// Invalid or zero capacity is not allowed and will lead to boot failure, hack 1 here.
 		st.remainingCapacity = st.averageTimeToEmpty = st.runTimeToEmpty = 1;
 	} else {
-		if (supplementConfig & (1U << BSSTimeToEmpty))
-			st.averageTimeToEmpty = st.averageTimeToEmptyHW;
-		else
-			st.averageTimeToEmpty = st.averageRate ? 60 * st.remainingCapacity / st.averageRate : 60 * st.remainingCapacity;
-		st.runTimeToEmpty = st.presentRate ? 60 * st.remainingCapacity / st.presentRate : 60 * st.remainingCapacity;
+		uint32_t swTimeToEmpty = st.averageRate ? 60 * st.remainingCapacity / st.averageRate : 60 * st.remainingCapacity;
+		if (supplementConfig & (1U << BSSTimeToEmpty)) {
+			if (st.averageTimeToEmptyHW > 0 && st.averageTimeToEmptyHW < 0xFFFE)
+				st.averageTimeToEmpty = st.averageTimeToEmptyHW;
+			else if ((st.state & BSTStateMask) == BSTDischarging)
+				st.averageTimeToEmpty = swTimeToEmpty;
+			else
+				st.averageTimeToEmpty = st.averageTimeToEmptyHW;
+		} else {
+			st.averageTimeToEmpty = swTimeToEmpty;
+		}
+		st.runTimeToEmpty = st.presentRate ? 60 * st.remainingCapacity / st.presentRate : swTimeToEmpty;
 	}
 
 	// Voltage
 	if (!st.presentVoltage || st.presentVoltage == BatteryInfo::ValueUnknown)
 		st.presentVoltage = st.designVoltage;
+
+	// Never report Charging/Full while an ACPI AC adapter exists and is disconnected.
+	IOSimpleLockLock(batteryInfoLock);
+	bool acDisconnected = BatteryManager::getShared()->adapterCount > 0 && !BatteryManager::getShared()->externalPowerConnected();
+	IOSimpleLockUnlock(batteryInfoLock);
+	if (acDisconnected) {
+		if ((st.state & BSTStateMask) == BSTCharging || (st.state & BSTStateMask) == BSTNotCharging) {
+			st.state = (st.state & ~BSTStateMask) | BSTDischarging;
+		}
+	}
 
 	// Check battery state
 	bool bogus = false;
@@ -381,13 +401,12 @@ bool ACPIBattery::updateRealTimeStatus(bool quickPoll) {
 			DBGLOG("acpib", "battery %d charging", id);
 			st.calculatedACAdapterConnected = true;
 			st.batteryIsFull = false;
-			if (supplementConfig & (1U << BSSTimeToFull)) {
+			int diff = st.remainingCapacity < st.lastFullChargeCapacity ? st.lastFullChargeCapacity - st.remainingCapacity : 0;
+			uint32_t swTimeToFull = st.averageRate ? 60 * diff / st.averageRate : 60 * diff;
+			if ((supplementConfig & (1U << BSSTimeToFull)) && st.timeToFullHW < 0xFFFE) {
 				st.timeToFull = st.timeToFullHW;
 			} else {
-				int diff = st.remainingCapacity < st.lastFullChargeCapacity ? st.lastFullChargeCapacity - st.remainingCapacity : 0;
-				st.timeToFull = 60 * diff;
-				if (st.averageRate != 0)
-					st.timeToFull /= st.averageRate;
+				st.timeToFull = swTimeToFull;
 			}
 			st.signedPresentRate = st.presentRate;
 			st.signedAverageRate = st.averageRate;
@@ -438,40 +457,88 @@ bool ACPIBattery::updateStaticStatus(bool *calculatedACAdapterConnection) {
 
 		bool connected = (acpi & 0x10) ? true : false;
 		IOSimpleLockLock(batteryInfoLock);
-		if (connected == batteryInfo->connected && !batteryInfo->state.needUpdate) {
-			// No status change, most likely, just continue
-			if (calculatedACAdapterConnection)
-				*calculatedACAdapterConnection = batteryInfo->state.calculatedACAdapterConnected;
-			IOSimpleLockUnlock(batteryInfoLock);
-		} else if (!connected) {
-			// Disconnected, reset the state
-			*batteryInfo = BatteryInfo{};
-			IOSimpleLockUnlock(batteryInfoLock);
-			if (calculatedACAdapterConnection)
-				*calculatedACAdapterConnection = false;
-			DBGLOG("acpib", "battery %d disconnected", id);
-		} else {
-			// Connected, most expensive
-			IOSimpleLockUnlock(batteryInfoLock);
+		bool wasConnected = batteryInfo->connected;
+		bool needUpdate = batteryInfo->state.needUpdate;
+		bool prevCalcAC = batteryInfo->state.calculatedACAdapterConnected;
+		IOSimpleLockUnlock(batteryInfoLock);
+
+		if (connected) {
+			disconnectCount = 0;
+			if (wasConnected && !needUpdate) {
+				if (calculatedACAdapterConnection)
+					*calculatedACAdapterConnection = prevCalcAC;
+				return true;
+			}
+
 			BatteryInfo bi;
 			bi.connected = true;
-			if (!getBatteryInfo(bi, true) && !getBatteryInfo(bi, false))
+			if (!getBatteryInfo(bi, true) && !getBatteryInfo(bi, false)) {
+				// Preserve existing valid battery info across a transient _BIX/_BIF glitch.
+				if (wasConnected) {
+					if (calculatedACAdapterConnection)
+						*calculatedACAdapterConnection = prevCalcAC;
+					SYSLOG("acpib", "battery %d getBatteryInfo glitch, keeping cached info", id);
+					return true;
+				}
 				bi.connected = false;
+			}
 
 			if (calculatedACAdapterConnection)
-				*calculatedACAdapterConnection = bi.state.calculatedACAdapterConnected;
+				*calculatedACAdapterConnection = wasConnected ? prevCalcAC : bi.state.calculatedACAdapterConnected;
 
 			IOSimpleLockLock(batteryInfoLock);
-			*batteryInfo = bi;
+			if (wasConnected && batteryInfo->connected && bi.connected) {
+				// Preserve live _BST / CBSS telemetry across _BIX/_BIF static refreshes
+				// so concurrent SMBus polls never observe zeroed remainingCapacity.
+				BatteryInfo::State live = batteryInfo->state;
+				live.lastFullChargeCapacity = bi.state.lastFullChargeCapacity;
+				live.designVoltage = bi.state.designVoltage;
+				live.designCapacityWarning = bi.state.designCapacityWarning;
+				live.designCapacityLow = bi.state.designCapacityLow;
+				live.powerUnitIsWatt = bi.state.powerUnitIsWatt;
+				live.publishTemperatureKey = bi.state.publishTemperatureKey;
+				live.needUpdate = false;
+				*batteryInfo = bi;
+				batteryInfo->state = live;
+			} else {
+				*batteryInfo = bi;
+			}
 			IOSimpleLockUnlock(batteryInfoLock);
 
 			DBGLOG("acpib", "battery %d connected or updated -> %d", id, bi.connected);
+			return bi.connected;
 		}
 
-		return connected;
+		// _STA reported battery absent: debounce when previously connected to ride out EC timeouts.
+		if (wasConnected && ++disconnectCount < DisconnectDebounceThreshold) {
+			SYSLOG("acpib", "battery %d transient _STA %x (%u/%u), holding state", id, acpi, disconnectCount, DisconnectDebounceThreshold);
+			if (calculatedACAdapterConnection)
+				*calculatedACAdapterConnection = prevCalcAC;
+			return true;
+		}
+
+		IOSimpleLockLock(batteryInfoLock);
+		*batteryInfo = BatteryInfo{};
+		IOSimpleLockUnlock(batteryInfoLock);
+		if (calculatedACAdapterConnection)
+			*calculatedACAdapterConnection = false;
+		DBGLOG("acpib", "battery %d disconnected", id);
+		return false;
 	}
 
-	// Failure to obtain battery status, this is very bad
+	// Failure to obtain battery _STA status (e.g. EC timeout): debounce before marking disconnected.
+	IOSimpleLockLock(batteryInfoLock);
+	bool wasConnected = batteryInfo->connected;
+	bool prevCalcAC = batteryInfo->state.calculatedACAdapterConnected;
+	IOSimpleLockUnlock(batteryInfoLock);
+
+	if (wasConnected && ++disconnectCount < DisconnectDebounceThreshold) {
+		SYSLOG("acpib", "battery %d _STA read failed (%u/%u), holding state", id, disconnectCount, DisconnectDebounceThreshold);
+		if (calculatedACAdapterConnection)
+			*calculatedACAdapterConnection = prevCalcAC;
+		return true;
+	}
+
 	IOSimpleLockLock(batteryInfoLock);
 	batteryInfo->connected = false;
 	batteryInfo->state.calculatedACAdapterConnected = false;

@@ -15,6 +15,13 @@ bool ACPIACAdapter::updateStatus() {
 	if (device->evaluateInteger(AcpiPowerSource, &acpi) == kIOReturnSuccess) {
 		DBGLOG("acpic", "return power source %x for %d", acpi, id);
 		connected = acpi ? true : false;
+	} else {
+		// Preserve last known AC state across transient EC/ACPI read failures.
+		IOSimpleLockLock(adapterInfoLock);
+		connected = adapterInfo->connected;
+		IOSimpleLockUnlock(adapterInfoLock);
+		DBGLOG("acpic", "failed to query power source for %d, keeping %d", id, connected);
+		return connected;
 	}
 
 	IOSimpleLockLock(adapterInfoLock);

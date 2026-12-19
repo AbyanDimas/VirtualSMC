@@ -50,6 +50,11 @@ public:
 	static constexpr uint32_t QuickPollCount = QuickPollPeriod / QuickPollInterval;
 
 	/**
+	 *  Consecutive failed or disconnected _STA polls required before clearing battery
+	 */
+	static constexpr uint32_t DisconnectDebounceThreshold = 4;
+
+	/**
 	 *  Battery status obtained from ACPI _BST
 	 */
 	enum {
@@ -148,6 +153,12 @@ private:
 	 *  Current battery ACPI device
 	 */
 	IOACPIPlatformDevice *device {nullptr};
+
+	/**
+	 *  Consecutive transient disconnect / EC read error counters
+	 */
+	uint32_t disconnectCount {0};
+	uint32_t bstErrorCount {0};
 
 	/**
 	 *  Related ACPI methods
