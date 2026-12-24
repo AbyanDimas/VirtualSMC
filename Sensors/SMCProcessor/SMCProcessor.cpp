@@ -194,17 +194,32 @@ void SMCProcessor::timerCallback() {
 
 		// Recalculate real energy values after time
 		if (energyDelta >= MinDeltaForRescheduleNs && (counters.eventFlags & Counters::PowerAny)) {
-			timerEnergyLastTime = time;
-			for (size_t i = 0; i < cpuTopology.packageCount; i++) {
+			// Prevent concurrent SMC readers (e.g. Stats + HWMonitorSMC2) from overwriting
+			// valid wattage with 0.0 when updateCounters() (500 ms) has not sampled a new MSR value yet.
+			bool anyAdvanced = false;
+			for (size_t i = 0; i < cpuTopology.packageCount && !anyAdvanced; i++) {
 				for (size_t j = 0; j < Counters::EnergyTotal; j++) {
-					double p;
-					if (counters.energyAfter[i][j] < counters.energyBefore[i][j])
-						p = UINT64_MAX - counters.energyBefore[i][j] + counters.energyAfter[i][j];
-					else
-						p = counters.energyAfter[i][j] - counters.energyBefore[i][j];
-
-					counters.energyBefore[i][j] = counters.energyAfter[i][j];
-					counters.power[i][j] = p / (energyDelta / 1000000000.0) * counters.energyUnits[i];
+					if (!(counters.eventFlags & Counters::energyFlags(j)))
+						continue;
+					uint64_t after = __atomic_load_n(&counters.energyAfter[i][j], __ATOMIC_RELAXED);
+					if (after != counters.energyBefore[i][j]) {
+						anyAdvanced = true;
+						break;
+					}
+				}
+			}
+			if (anyAdvanced || energyDelta >= convertMsToNs(TimerTimeoutMs * 2)) {
+				timerEnergyLastTime = time;
+				for (size_t i = 0; i < cpuTopology.packageCount; i++) {
+					for (size_t j = 0; j < Counters::EnergyTotal; j++) {
+						if (!(counters.eventFlags & Counters::energyFlags(j)))
+							continue;
+						uint64_t after = __atomic_load_n(&counters.energyAfter[i][j], __ATOMIC_RELAXED);
+						// MSR_*_ENERGY_STATUS defines bits 31:0 as a 32-bit wrap-around counter.
+						uint32_t rawDelta = static_cast<uint32_t>(after) - static_cast<uint32_t>(counters.energyBefore[i][j]);
+						counters.energyBefore[i][j] = after;
+						counters.power[i][j] = static_cast<double>(rawDelta) / (energyDelta / 1000000000.0) * counters.energyUnits[i];
+					}
 				}
 			}
 		}
@@ -343,6 +358,7 @@ bool SMCProcessor::start(IOService *provider) {
 	}
 
 	setProperty("VersionInfo", kextVersion);
+	setProperty("HP14SRaplFix", kOSBooleanTrue);
 
 	auto &bdi = BaseDeviceInfo::get();
 	cpuGeneration = bdi.cpuGeneration;
